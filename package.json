@@ -1,0 +1,53 @@
+{
+  "name": "dsh-auto-provision",
+  "version": "0.1.0",
+  "description": "Task-scoped capability provisioning for DeepSeek Harness — auto-install skills and plugins when a task needs them, then switch plugins off when the task ends while skills persist.",
+  "type": "module",
+  "main": "index.mjs",
+  "exports": {
+    ".": "./index.mjs",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.mjs",
+    "lib",
+    "cordis.patch.yml",
+    "default-config.json",
+    "README.md",
+    "LICENSE"
+  ],
+  "license": "MIT",
+  "author": "whukkk",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/whukkk/dsh-auto-provision.git"
+  },
+  "homepage": "https://github.com/whukkk/dsh-auto-provision#readme",
+  "bugs": {
+    "url": "https://github.com/whukkk/dsh-auto-provision/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "skills",
+    "provisioning",
+    "auto-install",
+    "plugin-lifecycle"
+  ],
+  "scripts": {
+    "test": "node --experimental-test-isolation=none --test test/*.test.mjs",
+    "test:isolated": "node --test test/*.test.mjs"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}
