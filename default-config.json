@@ -1,0 +1,122 @@
+{
+  "version": 1,
+  "enabled": true,
+  "graceMs": 5000,
+  "autoAcquire": true,
+  "announce": true,
+  "skillScope": "",
+  "maxAcquirePerTurn": 4,
+  "_comment": "默认规则只引用本机 ~/.agents/skills 里确实存在的技能。office / office-* 由宿主内置 provider 提供，永远可用，不需要下载，因此不在此列。catalog 里的 plugin 条目是示例，默认没有规则引用它，只有显式调用 provision_acquire(capabilities:['codex-web-search']) 才会启用。",
+  "rules": [
+    {
+      "id": "frontend-design",
+      "description": "前端界面设计、样式打磨、页面重构",
+      "when": {
+        "anyKeywords": ["前端", "界面", "页面", "样式", "css", "tailwind", "组件", "ui", "ux", "布局", "landing page", "响应式"],
+        "anyPatterns": ["\\b(React|Vue|Svelte|Next\\.js|Astro)\\b"],
+        "workspaceGlobs": [],
+        "neverKeywords": ["别改样式", "只改后端"]
+      },
+      "minScore": 2,
+      "capabilities": [
+        { "id": "frontend-design", "kind": "skill", "lifetime": "persistent" },
+        { "id": "frontend-ui-engineering", "kind": "skill", "lifetime": "persistent" }
+      ]
+    },
+    {
+      "id": "test-first",
+      "description": "实现功能或修 bug 时走测试驱动",
+      "when": {
+        "anyKeywords": ["测试", "test", "tdd", "单测", "回归", "bug", "修复", "覆盖率"],
+        "anyPatterns": ["\\b(pytest|vitest|jest|node --test|playwright)\\b"],
+        "workspaceGlobs": [],
+        "neverKeywords": ["别写测试", "不用测试"]
+      },
+      "minScore": 2,
+      "capabilities": [
+        { "id": "tdd", "kind": "skill", "lifetime": "persistent" },
+        { "id": "test-driven-development", "kind": "skill", "lifetime": "persistent" }
+      ]
+    },
+    {
+      "id": "browser-automation",
+      "description": "真实浏览器里的自动化、截图、调试",
+      "when": {
+        "anyKeywords": ["浏览器", "browser", "截图", "screenshot", "爬虫", "自动化测试", "devtools"],
+        "anyPatterns": ["\\b(chrome-devtools|playwright|puppeteer)\\b"],
+        "workspaceGlobs": [],
+        "neverKeywords": []
+      },
+      "minScore": 2,
+      "capabilities": [
+        { "id": "playwright", "kind": "skill", "lifetime": "persistent" },
+        { "id": "webapp-testing", "kind": "skill", "lifetime": "persistent" }
+      ]
+    },
+    {
+      "id": "code-review",
+      "description": "提交前的代码审查与质量把关",
+      "when": {
+        "anyKeywords": ["审查", "code review", "review", "合并", "merge", "质量", "重构"],
+        "anyPatterns": ["\\b(pull request|diff)\\b"],
+        "workspaceGlobs": [],
+        "neverKeywords": ["不用审查"]
+      },
+      "minScore": 2,
+      "capabilities": [
+        { "id": "code-review", "kind": "skill", "lifetime": "persistent" }
+      ]
+    }
+  ],
+  "catalog": {
+    "frontend-design": {
+      "kind": "skill",
+      "channel": "local",
+      "path": "{{AGENTS_HOME}}/skills/frontend-design",
+      "description": "有辨识度的前端视觉设计"
+    },
+    "frontend-ui-engineering": {
+      "kind": "skill",
+      "channel": "local",
+      "path": "{{AGENTS_HOME}}/skills/frontend-ui-engineering",
+      "description": "生产级、可访问的 UI 实现"
+    },
+    "tdd": {
+      "kind": "skill",
+      "channel": "local",
+      "path": "{{AGENTS_HOME}}/skills/tdd",
+      "description": "红-绿-重构测试驱动循环"
+    },
+    "test-driven-development": {
+      "kind": "skill",
+      "channel": "local",
+      "path": "{{AGENTS_HOME}}/skills/test-driven-development",
+      "description": "测试先行的工作流"
+    },
+    "playwright": {
+      "kind": "skill",
+      "channel": "local",
+      "path": "{{AGENTS_HOME}}/skills/playwright",
+      "description": "命令行驱动真实浏览器"
+    },
+    "webapp-testing": {
+      "kind": "skill",
+      "channel": "local",
+      "path": "{{AGENTS_HOME}}/skills/webapp-testing",
+      "description": "本地 Web 应用的 Playwright 验证"
+    },
+    "code-review": {
+      "kind": "skill",
+      "channel": "local",
+      "path": "{{AGENTS_HOME}}/skills/code-review",
+      "description": "标准与规格双轴代码审查"
+    },
+    "codex-web-search": {
+      "kind": "plugin",
+      "channel": "npm",
+      "package": "@dhicoc/dsh-codex-web-search-mcp",
+      "rowId": "codex-web-search-mcp",
+      "description": "示例插件：任务结束会被停用。默认无规则引用，需显式 acquire。"
+    }
+  }
+}
