@@ -1,0 +1,342 @@
+/**
+ * End-to-end wiring test: drive the real plugin entry point against a fake
+ * host context and a throwaway DSH_HOME.
+ *
+ * This is the test that would have caught signature drift between `index.mjs`
+ * and the lib modules — the unit tests each prove their own module, but only
+ * this one proves the plugin actually mounts, registers tools, acquires on a
+ * user message, and releases a plugin at turn end while leaving the skill.
+ */
+
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtemp, rm, readFile, writeFile, mkdir } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+import { apply } from '../index.mjs'
+
+/** A fake cordis context that records what the plugin registers. */
+function makeCtx() {
+  const handlers = new Map()
+  const tools = []
+  const ctx = {
+    logger: { info() {}, warn() {} },
+    on(event, handler) {
+      const list = handlers.get(event) ?? []
+      list.push(handler)
+      handlers.set(event, list)
+      return () => {
+        const cur = handlers.get(event) ?? []
+        handlers.set(event, cur.filter((h) => h !== handler))
+      }
+    },
+    tools: {
+      register(def) {
+        tools.push(def)
+        return () => {}
+      },
+    },
+    // The plugin only uses ctx.inject for the optional webServer routes.
+    inject() {},
+    get() {
+      return undefined
+    },
+  }
+  return {
+    ctx,
+    tools,
+    handlers,
+    async emit(event, ...args) {
+      const out = []
+      for (const h of handlers.get(event) ?? []) out.push(await h(...args))
+      return out
+    },
+    has(event) {
+      return (handlers.get(event) ?? []).length > 0
+    },
+  }
+}
+
+/** Build a temp DSH home with one profile and one source skill. */
+async function makeHome() {
+  const root = await mkdtemp(join(tmpdir(), 'ap-e2e-'))
+  const dshHome = join(root, '.dsh')
+  const profileDir = join(dshHome, 'profiles', 'desktop')
+  await mkdir(profileDir, { recursive: true })
+  await writeFile(join(profileDir, 'cordis.patch.yml'), '# patch\n[]\n', 'utf8')
+  await writeFile(
+    join(profileDir, 'package.json'),
+    JSON.stringify({ name: 'p', private: true, dependencies: {}, dsh: { profile: { bundles: [] } } }, null, 2),
+    'utf8',
+  )
+
+  // A local skill the catalog can point at.
+  const skillSrc = join(root, 'src-skill')
+  await mkdir(skillSrc, { recursive: true })
+  await writeFile(
+    join(skillSrc, 'SKILL.md'),
+    '---\nname: demo-skill\ndescription: A demo skill used by the end-to-end test only.\n---\n\n# Demo\n\nBody.\n',
+    'utf8',
+  )
+
+  const config = {
+    enabled: true,
+    autoAcquire: true,
+    graceMs: 0,
+    maxAcquirePerTurn: 4,
+    rules: [
+      {
+        id: 'demo-rule',
+        when: { anyKeywords: ['demo-task'] },
+        minScore: 1,
+        capabilities: [{ id: 'demo-skill', kind: 'skill', lifetime: 'persistent' }],
+      },
+    ],
+    catalog: {
+      'demo-skill': { kind: 'skill', channel: 'local', path: skillSrc },
+    },
+  }
+  await mkdir(join(dshHome, 'auto-provision'), { recursive: true })
+  await writeFile(join(dshHome, 'auto-provision', 'config.json'), JSON.stringify(config, null, 2), 'utf8')
+
+  return { root, dshHome, profileDir, skillSrc }
+}
+
+test('e2e: 插件能挂载、注册全部工具、监听关键事件', async () => {
+  const home = await makeHome()
+  const prevHome = process.env.DSH_HOME
+  process.env.DSH_HOME = home.dshHome
+  try {
+    const fake = makeCtx()
+    const dispose = apply(fake.ctx, { dshHome: home.dshHome, profileDir: home.profileDir })
+    assert.equal(typeof dispose, 'function')
+
+    const names = fake.tools.map((t) => t.name).sort()
+    assert.deepEqual(names, [
+      'provision_acquire',
+      'provision_config',
+      'provision_install_plugin',
+      'provision_install_skill',
+      'provision_plan',
+      'provision_release',
+      'provision_status',
+    ])
+
+    assert.ok(fake.has('session/event'), 'must observe the session event feed')
+    assert.ok(fake.has('agent/pre-step'), 'must observe agent/pre-step for auto-acquire')
+
+    await dispose()
+  } finally {
+    if (prevHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = prevHome
+    await rm(home.root, { recursive: true, force: true })
+  }
+})
+
+test('e2e: provision_plan 不装任何东西，只报告命中', async () => {
+  const home = await makeHome()
+  try {
+    const fake = makeCtx()
+    const dispose = apply(fake.ctx, { dshHome: home.dshHome, profileDir: home.profileDir })
+    const planTool = fake.tools.find((t) => t.name === 'provision_plan')
+
+    const raw = await planTool.execute({ task: 'demo-task please' })
+    const plan = JSON.parse(raw)
+    assert.equal(plan.ok, true)
+    assert.equal(plan.matches.length, 1)
+    assert.equal(plan.matches[0].capability, 'demo-skill')
+    assert.equal(plan.matches[0].kind, 'skill')
+    assert.deepEqual(plan.matches[0].evidence.keywords, ['demo-task'])
+
+    // Nothing installed yet.
+    const target = join(home.dshHome, 'skills', 'demo-skill', 'SKILL.md')
+    await assert.rejects(readFile(target), 'plan must not install')
+
+    await dispose()
+  } finally {
+    await rm(home.root, { recursive: true, force: true })
+  }
+})
+
+test('e2e: provision_acquire 安装技能，且技能永久保留', async () => {
+  const home = await makeHome()
+  try {
+    const fake = makeCtx()
+    const dispose = apply(fake.ctx, { dshHome: home.dshHome, profileDir: home.profileDir })
+    const acquire = fake.tools.find((t) => t.name === 'provision_acquire')
+
+    const res = JSON.parse(await acquire.execute({ task: 'demo-task', session: 's1' }))
+    assert.equal(res.ok, true, JSON.stringify(res))
+    assert.equal(res.acquired.length, 1)
+    assert.equal(res.acquired[0].kind, 'skill')
+
+    const installed = await readFile(join(home.dshHome, 'skills', 'demo-skill', 'SKILL.md'), 'utf8')
+    assert.match(installed, /name: demo-skill/)
+
+    // Turn ends: a skill lease must NOT remove the skill.
+    await fake.emit('session/event', { id: 's1' }, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+    await new Promise((r) => setTimeout(r, 30))
+
+    const stillThere = await readFile(join(home.dshHome, 'skills', 'demo-skill', 'SKILL.md'), 'utf8')
+    assert.match(stillThere, /name: demo-skill/, 'skills persist across task end')
+
+    await dispose()
+  } finally {
+    await rm(home.root, { recursive: true, force: true })
+  }
+})
+
+test('e2e: 自动模式在 pre-step 里就把技能备好', async () => {
+  const home = await makeHome()
+  try {
+    const fake = makeCtx()
+    const dispose = apply(fake.ctx, { dshHome: home.dshHome, profileDir: home.profileDir })
+
+    const messages = [{ role: 'user', content: 'please run demo-task now' }]
+    const next = async () => ({ kind: 'enter', messages })
+    await fake.emit('agent/pre-step', { agent: { id: 's2' }, messages }, next)
+
+    const installed = await readFile(join(home.dshHome, 'skills', 'demo-skill', 'SKILL.md'), 'utf8')
+    assert.match(installed, /name: demo-skill/)
+
+    await dispose()
+  } finally {
+    await rm(home.root, { recursive: true, force: true })
+  }
+})
+
+/** Read the `disabled:` state of one patch row, or undefined when absent. */
+function rowDisabledState(patch, rowId) {
+  const lines = patch.split(/\r?\n/u)
+  const start = lines.findIndex((l) => l.startsWith(`- id: ${rowId}`))
+  if (start === -1) return undefined
+  for (let i = start + 1; i < lines.length; i += 1) {
+    const line = lines[i]
+    if (line.startsWith('- ')) break // next row
+    const m = /^\s{2}disabled:\s*(true|false)\s*$/u.exec(line)
+    if (m) return m[1] === 'true'
+  }
+  return false
+}
+
+test('e2e: 插件型能力在 turn/end 后写 disabled:true', async () => {
+  const home = await makeHome()
+  try {
+    // Point the catalog at a plugin whose row already exists in the patch layer,
+    // so acquire must not need pnpm at all (already-installed path).
+    const patchPath = join(home.profileDir, 'cordis.patch.yml')
+    // No `[]` placeholder here: once a file carries entries it must be a plain
+    // entry list, and mixing the placeholder with real entries is rejected.
+    await writeFile(
+      patchPath,
+      ['# patch', '- id: demo-row', "  name: 'demo-plugin'", '  disabled: true', ''].join('\n'),
+      'utf8',
+    )
+    await writeFile(
+      join(home.profileDir, 'package.json'),
+      JSON.stringify(
+        { name: 'p', private: true, dependencies: { 'demo-plugin': '1.0.0' }, dsh: { profile: { bundles: ['demo-plugin'] } } },
+        null,
+        2,
+      ),
+      'utf8',
+    )
+    await mkdir(join(home.profileDir, 'node_modules', 'demo-plugin'), { recursive: true })
+    await writeFile(
+      join(home.profileDir, 'node_modules', 'demo-plugin', 'package.json'),
+      JSON.stringify({ name: 'demo-plugin', version: '1.0.0', main: 'index.js' }),
+      'utf8',
+    )
+
+    const cfgPath = join(home.dshHome, 'auto-provision', 'config.json')
+    const cfg = JSON.parse(await readFile(cfgPath, 'utf8'))
+    cfg.rules[0].capabilities = [{ id: 'demo-plugin', kind: 'plugin', lifetime: 'ephemeral' }]
+    cfg.catalog = {
+      'demo-plugin': { kind: 'plugin', channel: 'npm', package: 'demo-plugin', rowId: 'demo-row' },
+    }
+    await writeFile(cfgPath, JSON.stringify(cfg, null, 2), 'utf8')
+
+    const fake = makeCtx()
+    const dispose = apply(fake.ctx, { dshHome: home.dshHome, profileDir: home.profileDir })
+    const acquire = fake.tools.find((t) => t.name === 'provision_acquire')
+
+    const res = JSON.parse(await acquire.execute({ task: 'demo-task', session: 's3' }))
+    assert.equal(res.ok, true, JSON.stringify(res))
+    assert.equal(res.acquired[0].kind, 'plugin')
+
+    // Acquire force-enables the row.
+    let patch = await readFile(patchPath, 'utf8')
+    assert.equal(
+      rowDisabledState(patch, 'demo-row'),
+      false,
+      `row should be enabled, got:\n${patch}`,
+    )
+
+    // Turn completes -> grace 0 -> release disables the row again.
+    await fake.emit('session/event', { id: 's3' }, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+    await new Promise((r) => setTimeout(r, 250))
+
+    patch = await readFile(patchPath, 'utf8')
+    assert.equal(
+      rowDisabledState(patch, 'demo-row'),
+      true,
+      `row should be disabled again, got:\n${patch}`,
+    )
+
+    // The package itself must still be installed — we only switch it off.
+    const pkg = JSON.parse(await readFile(join(home.profileDir, 'node_modules', 'demo-plugin', 'package.json'), 'utf8'))
+    assert.equal(pkg.name, 'demo-plugin')
+
+    await dispose()
+  } finally {
+    await rm(home.root, { recursive: true, force: true })
+  }
+})
+
+test('e2e: aborted 轮次不回收（重试还需要它）', async () => {
+  const home = await makeHome()
+  try {
+    const fake = makeCtx()
+    const dispose = apply(fake.ctx, { dshHome: home.dshHome, profileDir: home.profileDir })
+    const acquire = fake.tools.find((t) => t.name === 'provision_acquire')
+
+    await acquire.execute({ task: 'demo-task', session: 's4' })
+    await fake.emit('session/event', { id: 's4' }, { type: 'turn/end', data: { turn: 1, reason: { kind: 'aborted' } } })
+    await new Promise((r) => setTimeout(r, 50))
+
+    const status = JSON.parse(
+      await fake.tools.find((t) => t.name === 'provision_status').execute({ session: 's4' }),
+    )
+    assert.equal(status.leases.length, 1, 'aborted turn must keep the lease')
+
+    await dispose()
+  } finally {
+    await rm(home.root, { recursive: true, force: true })
+  }
+})
+
+test('e2e: provision_config 改动立即生效，不用重启', async () => {
+  const home = await makeHome()
+  try {
+    const fake = makeCtx()
+    const dispose = apply(fake.ctx, { dshHome: home.dshHome, profileDir: home.profileDir })
+
+    const before = JSON.parse(await fake.tools.find((t) => t.name === 'provision_status').execute({}))
+    assert.equal(before.enabled, true)
+
+    await fake.tools.find((t) => t.name === 'provision_config').execute({ action: 'set', patch: { enabled: false } })
+
+    const after = JSON.parse(await fake.tools.find((t) => t.name === 'provision_status').execute({}))
+    assert.equal(after.enabled, false)
+
+    const acquire = fake.tools.find((t) => t.name === 'provision_acquire')
+    const refused = JSON.parse(await acquire.execute({ task: 'demo-task', session: 's5' }))
+    assert.equal(refused.ok, false)
+    assert.equal(refused.code, 'EDISABLED')
+
+    await dispose()
+  } finally {
+    await rm(home.root, { recursive: true, force: true })
+  }
+})
