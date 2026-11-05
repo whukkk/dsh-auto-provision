@@ -1,0 +1,15 @@
+# dependencies / build output
+node_modules/
+*.tgz
+.npm-cache/
+.pnpm-store/
+
+# local test scratch
+.install-test/
+*.log
+log.ndjson
+
+# OS noise
+.DS_Store
+Thumbs.db
+desktop.ini
