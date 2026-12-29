@@ -5,8 +5,8 @@
     "zh-cn": "dsh-auto-provision"
   },
   "description": {
-    "en": "Task-scoped capability provisioning for DeepSeek Harness. Skills install into the shared library and stay; plugins are leased for one task and switched off when it ends.",
-    "zh-cn": "按任务装配能力：技能装进共享库并永久保留，插件只为当前任务租用，任务结束自动停用。"
+    "en": "Find and install DSH plugins and skills for a task with configurable cleanup.",
+    "zh-cn": "按任务查找并安装 DSH 插件与技能，可选择任务完成后的处理方式。"
   },
   "metadata": {
     "categories": {
@@ -28,8 +28,8 @@
         "zh-cn": "按任务装配"
       },
       "description": {
-        "en": "Installs only the skills or plugins a task actually needs, then switches the plugins off when the task ends. Skills are never removed, so the library accumulates.",
-        "zh-cn": "任务需要什么才装什么；任务结束把插件停用，技能永久保留，能力库只增不减。"
+        "en": "Search DSH, GitHub and external markets, install trusted capabilities and choose whether to keep, disable or remove them.",
+        "zh-cn": "从 DSH 市场、GitHub 和外部市场查找能力，自动安装可信来源。任务结束后插件可保留、停用或卸载，技能可保留或删除。"
       },
       "author": "whukkk",
       "homepage": "https://github.com/whukkk/dsh-auto-provision#readme",
@@ -47,6 +47,18 @@
         ]
       },
       "versions": [
+        {
+          "version": "0.2.0",
+          "publishTimestamp": 1798550034,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/whukkk/dsh-auto-provision",
+            "commit": "f7d66aa9718806a2a5dbfe8463050202c8b4c386"
+          },
+          "engines": {
+            "dsh": ">=0.2.2-rc.1"
+          }
+        },
         {
           "version": "0.1.0",
           "publishTimestamp": 1793886478,
