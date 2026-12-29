@@ -517,3 +517,31 @@ test('parallel updates persist both policies without losing rules', async t => {
   assert.equal(status.pluginAfterTask, 'keep')
   assert.equal(status.rules[0].id, 'demo-rule')
 })
+
+test('explicit ability names work with custom rules, opt out and dry runs never install', async t => {
+  const { emit, call, skill } = await fixture(t)
+  const plan = await call('plan', { task: '请用 skill:demo-skill 和 plugin:dsh-calc-tool' })
+  assert.deepEqual(plan.matches.map(x => [x.capability, x.kind]), [['demo-skill', 'skill'], ['dsh-calc-tool', 'plugin']])
+  const step = content => emit('agent/pre-step', {
+    agent: { id: 'a' }, messages: [{ source: { kind: 'user' }, content }],
+  }, async () => ({ kind: 'enter' }))
+  await step('demo-task，不要自动安装任何东西')
+  await assert.rejects(readFile(skill), { code: 'ENOENT' })
+  await step('请用 skill:demo-skill')
+  assert.match(await readFile(skill, 'utf8'), /Body/)
+})
+
+test('after failed activation the host continues, user can see the error without the task text', async t => {
+  const pluginManager = manager()
+  pluginManager.installBundle = async () => ({ application: 'failed', error: { code: 'incompatible-version' } })
+  const { emit, call } = await fixture(t, {
+    catalog: pluginCatalog,
+    rules: [{ id: 'example', when: { anyKeywords: ['demo-task'] }, capabilities: [{ id: 'demo', kind: 'plugin' }] }],
+  }, { pluginManager })
+  const [decision] = await emit('agent/pre-step', { agent: { id: 'a' }, messages: [{ role: 'user', content: 'demo-task secret' }] },
+    async () => ({ kind: 'enter' }))
+  assert.equal(decision.kind, 'enter')
+  const report = await call('status')
+  assert.equal(report.lastAutomatic[0].code, 'EMANAGER')
+  assert.ok(!JSON.stringify(report.lastAutomatic).includes('secret'))
+})

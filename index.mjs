@@ -87,6 +87,7 @@ async function resolveProfileDir(config, dshHome) {
 export function apply(ctx, rawConfig = {}) {
   const service = key => ctx.get?.(key)
   const resources = createResources()
+  const automaticReports = new Map()
   const disposers = []
   let disposed = false
 
@@ -205,7 +206,7 @@ export function apply(ctx, rawConfig = {}) {
 
     /** Snapshot of live leases — read-only. */
     snapshot(sessionId) {
-      return lifecycle.snapshot(sessionId)
+      return { ...lifecycle.snapshot(sessionId), lastAutomatic: automaticReports.get(sessionId) ?? [] }
     },
   }
 
@@ -228,7 +229,7 @@ export function apply(ctx, rawConfig = {}) {
     async onRelease(lease, reason) {
       const id = lease.capability.id
       const result = await resources.release(lease.sessionId, id)
-      log(`release ${id} reason=${reason} -> ${result.action ?? result.skipped ?? result.code ?? 'ok'}`)
+      if (cachedConfig?.announce || !result.ok) log(`release ${id} -> ${result.code ?? result.action ?? result.skipped ?? 'ok'}`)
       return result
     },
 
@@ -276,6 +277,7 @@ export function apply(ctx, rawConfig = {}) {
         target.on('session/disposed', (session) => {
           const id = session?.id
           if (!id) return
+          automaticReports.delete(id)
           void lifecycle.releaseAll(id, 'session-disposed')
         }),
       )
@@ -290,18 +292,20 @@ export function apply(ctx, rawConfig = {}) {
       const d = target.on('agent/pre-step', async ({ agent, messages }, next) => {
         const decision = await next()
         if (disposed || decision?.kind === 'reject') return decision
-        const config = await getConfig()
-        if (!config.enabled || !config.autoAcquire) return decision
         const text = lastUserText(messages)
         if (!text) return decision
+        const config = await getConfig()
+        if (!config.enabled || !config.autoAcquire) return decision
         const compiled = compileRules(config)
         if (!compiled.ok) {
           log(`rules invalid, auto-acquire skipped: ${compiled.reason}`)
           return decision
         }
-        const matched = matchTask(compiled.rules, text, {})
+        const matched = matchTask(compiled.rules, text, { workspace: agent?.session?.meta?.cwd })
         if (matched.matches.length === 0) return decision
         const sessionId = agent?.session?.id ?? agent?.id ?? 'default'
+        const report = []
+        automaticReports.set(sessionId, report)
         let budget = config.maxAcquirePerTurn
         for (const hit of matched.matches) {
           if (budget <= 0) break
@@ -311,7 +315,9 @@ export function apply(ctx, rawConfig = {}) {
           if (typeof id !== 'string' || id === '') continue
           budget -= 1
           const r = await lifecycle.acquire(sessionId, { id, kind: hit.capability.kind }, `rule:${hit.ruleId}`)
-          if (r?.ok === false) log(`auto-acquire ${id} failed: ${r.code} ${r.reason ?? ''}`)
+          report.push({ id, ok: r.ok, code: r.code, needsRestart: r.needsRestart,
+            skipped: r.skipped, installedNow: r.installedNow, shared: r.shared })
+          if (config.announce || !r.ok) log(`auto-acquire ${id} ${r.code ?? (r.needsRestart ? 'needs-restart' : 'ok')}`)
         }
         return decision
       })
