@@ -1,7 +1,7 @@
 /** Task-scoped skill and plugin provisioning for DeepSeek Harness. */
 
 import { join, resolve } from 'node:path'
-import { mkdir, readFile, readdir, appendFile, rm, rename, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, readdir, appendFile, stat } from 'node:fs/promises'
 
 import {
   loadConfig,
@@ -9,13 +9,13 @@ import {
   resolveDshHome,
   resolveAgentsHome,
   configDir,
-  configPath,
 } from './lib/config.js'
 import { compileRules, matchTask } from './lib/rules.js'
 import { createLifecycle } from './lib/lifecycle.js'
 import { prepareBundle, packageIdentity } from './lib/bundles.js'
 import { createResources, temporarySkill } from './lib/resources.js'
-import { installSkill, skillRootFor } from './lib/install-skill.js'
+import { discover, installGitHubSkill, validQuery } from './lib/discovery.js'
+import { installSkill, skillRootFor, SKILL_NAME_RE } from './lib/install-skill.js'
 import { buildTools } from './lib/tools.js'
 
 export const name = 'auto-provision'
@@ -122,44 +122,36 @@ export function apply(ctx, rawConfig = {}) {
   }
 
   async function saveConfig(patch) {
-    if (patch && patch.reset === true) {
-      try {
-        await rm(configPath(dshHome), { force: true })
-      } catch {
-        /* already gone */
-      }
-      cachedConfig = null
-      lastWarningKey = ''
-      log('config reset to shipped defaults')
-      return { reset: true, path: configPath(dshHome) }
-    }
     const saved = await saveUserConfig(patch, { dshHome })
     cachedConfig = null
-    log(`config updated: ${JSON.stringify(patch)}`)
-    return saved
+    log('settings changed: ' + Object.keys(patch).join(', '))
+    return { ok: saved.ok, path: saved.path }
   }
 
   // -------------------------------------------------------------------------
   // Capability resolution: catalog entry + rule-level kind/lifetime
   // -------------------------------------------------------------------------
 
-  function capabilityDef(config, id) {
-    const entry = config.catalog[id]
-    if (entry === undefined) return undefined
-    let ruleCap
-    for (const rule of config.rules) {
-      const found = rule.capabilities.find((c) => c.id === id)
-      if (found !== undefined) {
-        ruleCap = found
-        break
+  const network = () => ({ dshHome, pluginMarket: service('pluginMarket') })
+
+  async function resolveCapability(config, id, kind) {
+    const entry = Object.hasOwn(config.catalog, id) ? config.catalog[id] : null
+    kind = entry?.kind ?? kind ?? config.rules.flatMap(r => r.capabilities).find(c => c.id === id)?.kind ??
+      (id.startsWith('dsh-') ? 'plugin' : 'skill')
+    if (kind === 'skill' && SKILL_NAME_RE.test(id)) {
+      const root = skillRootFor(config.skillScope, { dshHome })
+      for (const path of [join(root, id, 'SKILL.md'), join(root, id + '.md')]) {
+        if (await stat(path).then(s => s.isFile(), () => false)) return { kind, id, existing: path }
       }
     }
-    const kind = ruleCap?.kind ?? entry.kind ?? 'skill'
-    return {
-      ...entry,
-      kind,
-      rowId: entry.rowId ?? id,
+    if (entry && (entry.channel !== 'local' || await stat(entry.path ?? '').then(() => true, () => false))) {
+      return { ...entry, rowId: entry.rowId ?? id }
     }
+    if (!validQuery.test(id)) return { ok: false, code: 'EINVALID', reason: '无效能力名' }
+    const result = await discover(id, kind, config, network())
+    if (!result.ok) return result
+    if (result.warnings.length) log('search ' + id + ' ' + result.warnings.join(', '))
+    return result.selected ?? { ok: false, code: 'EUNTRUSTED', reason: '没有匹配已信任来源的候选，请使用 provision_search 查看', detail: result }
   }
 
   // -------------------------------------------------------------------------
@@ -173,37 +165,20 @@ export function apply(ctx, rawConfig = {}) {
   // -------------------------------------------------------------------------
 
   const provisioner = {
-    /**
-     * Install one skill into the persistent library. Never removes anything.
-     *
-     * `dshHome` is passed explicitly: the installer defaults to the real
-     * `$DSH_HOME`, and a profile configured with a different home (tests, or
-     * a side-by-side install) must not write into the user's live library.
-     */
-    async installSkill(spec) {
-      const config = await getConfig()
-      const scope = spec.scope ?? config.skillScope
-      return installSkill({ ...spec, scope }, { dshHome })
+    async search(query, kind) {
+      return discover(query, kind, await getConfig(), network())
     },
 
-    async installPlugin(spec) {
+    async acquire(sessionId, capabilityId, { kind } = {}) {
       const config = await getConfig()
       if (!config.enabled) return { ok: false, code: 'EDISABLED' }
-      const { cleanup, ...result } = await prepareBundle(service('pluginManager'), spec, 'keep', await lastProfile())
-      return result
-    },
-
-    async acquire(sessionId, capabilityId, { why = '' } = {}) {
-      const config = await getConfig()
-      const cap = capabilityDef(config, capabilityId)
-      if (cap === undefined) {
-        return { ok: false, code: 'ENOTFOUND', reason: `catalog 里没有 ${capabilityId}` }
-      }
-
+      const cap = await resolveCapability(config, capabilityId, kind)
+      if (cap.ok === false) return cap
       if (cap.kind === 'skill') {
         const root = skillRootFor(config.skillScope, { dshHome })
         return resources.acquire(sessionId, capabilityId, join(root, capabilityId), async () => {
-          const installed = await installSkill({
+          if (cap.existing) return { ok: true, kind: 'skill', path: cap.existing, skipped: true, lifetime: 'persistent' }
+          const installed = cap.commit ? await installGitHubSkill(cap, config, network()) : await installSkill({
             scope: config.skillScope,
             channel: cap.channel,
             path: cap.path,
@@ -232,10 +207,7 @@ export function apply(ctx, rawConfig = {}) {
       return lifecycle.snapshot(sessionId)
     },
 
-    /** Release a session's leases now (manual release / session disposal). */
-    async releaseSession(sessionId, reason = 'manual') {
-      return lifecycle.releaseAll(sessionId, reason)
-    },
+
   }
 
   async function lastProfile() {
@@ -251,7 +223,7 @@ export function apply(ctx, rawConfig = {}) {
     // Called only when the capability is not already leased for this session.
     // The lease does not exist yet, so the context carries the session id.
     onAcquire(capability, context) {
-      return provisioner.acquire(context.sessionId, capability.id, { why: context.why })
+      return provisioner.acquire(context.sessionId, capability.id, { kind: capability.kind })
     },
 
     async onRelease(lease, reason) {
@@ -339,7 +311,7 @@ export function apply(ctx, rawConfig = {}) {
           const id = typeof hit.capability === 'string' ? hit.capability : hit.capability?.id
           if (typeof id !== 'string' || id === '') continue
           budget -= 1
-          const r = await lifecycle.acquire(sessionId, { id }, `rule:${hit.ruleId}`)
+          const r = await lifecycle.acquire(sessionId, { id, kind: hit.capability.kind }, `rule:${hit.ruleId}`)
           if (r?.ok === false) log(`auto-acquire ${id} failed: ${r.code} ${r.reason ?? ''}`)
         }
         return decision
@@ -362,33 +334,6 @@ export function apply(ctx, rawConfig = {}) {
     } catch (e) {
       log(`registering tool ${def.name} failed: ${e?.message ?? e}`)
     }
-  }
-
-  // -------------------------------------------------------------------------
-  // HTTP routes for the browser panel (web profile only, mounted reactively)
-  // -------------------------------------------------------------------------
-
-  try {
-    ctx.inject?.(['webServer'], (scope) => {
-      const server = scope.get?.('webServer') ?? scope.webServer
-      if (!server?.register) return
-      const route = (p, handler) => {
-        const d = server.register({ name: `auto-provision:${p}`, kind: 'exact', path: `/dsh-auto-provision${p}`, handler })
-        if (typeof d === 'function') disposers.push(d)
-      }
-      route('/status', async (req, res) => {
-        const url = new URL(req.url, 'http://localhost')
-        const sessionId = url.searchParams.get('session') ?? 'default'
-        const config = await getConfig()
-        sendJson(res, { ok: true, enabled: config.enabled, session: sessionId, ...provisioner.snapshot(sessionId) })
-      })
-      route('/config', async (req, res) => {
-        if (req.method === 'GET') return sendJson(res, { ok: true, config: await getConfig() })
-        sendJson(res, { ok: true, ...(await saveConfig(await readJsonBody(req))) })
-      })
-    })
-  } catch {
-    /* webServer is absent outside the web profile */
   }
 
   log(`mounted (dshHome=${dshHome})`)
@@ -443,25 +388,5 @@ function toTextTool(def) {
       title: def.name.replace(/_/g, ' '),
       rawInput: a,
     }),
-  }
-}
-
-function sendJson(res, data, status = 200) {
-  try {
-    res.writeHead(status, { 'content-type': 'application/json' })
-    res.end(JSON.stringify(data))
-  } catch {
-    /* client went away */
-  }
-}
-
-async function readJsonBody(req) {
-  const chunks = []
-  for await (const chunk of req) chunks.push(chunk)
-  if (chunks.length === 0) return {}
-  try {
-    return JSON.parse(Buffer.concat(chunks).toString('utf8'))
-  } catch {
-    return {}
   }
 }

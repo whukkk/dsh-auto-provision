@@ -120,6 +120,7 @@ test('e2e: 插件能挂载、注册全部工具、监听关键事件', async () 
       'provision_install_skill',
       'provision_plan',
       'provision_release',
+      'provision_search',
       'provision_status',
     ])
 
@@ -445,4 +446,55 @@ test('uninstall never removes pre-existing bundles or user upgrades', async t =>
     assert.equal(pluginManager.current.enabled, initial ?? true)
   }
   assert.deepEqual(pluginManager.actions.map(x => x[0]), ['enable', 'enable', 'install'])
+})
+
+test('a rule without a catalog entry can discover, install and retire a trusted bundle', async t => {
+  const pluginManager = manager()
+  const calls = []
+  const pluginMarket = {
+    listIndexes: () => [{ url: 'market' }],
+    async search(url, { text }) {
+      calls.push(text)
+      return { entries: [{ name: 'demo-plugin', repository: { url: 'https://github.com/org/demo-plugin' },
+        versions: [{ version: '1.2.3', source: { type: 'npm' } }] }] }
+    },
+  }
+  t.mock.method(globalThis, 'fetch', async url => {
+    calls.push(url)
+    return Response.json({ items: [], objects: [], full_name: 'org/demo-plugin' })
+  })
+  const rule = { id: 'task', when: { anyKeywords: ['绘图'] }, capabilities: [{ id: 'demo-plugin', kind: 'plugin' }] }
+  const { emit, call } = await fixture(t, {
+    pluginAfterTask: 'uninstall', rules: [rule],
+    discovery: { trustedPlugins: { 'demo-plugin@1.2.3': 'org/demo-plugin' } },
+  }, { pluginManager, pluginMarket })
+  const task = '绘图 secret-project-42'
+  assert.ok((await call('acquire', { task, dryRun: true })).ok)
+  assert.deepEqual(calls, [])
+  await emit('agent/pre-step', { agent: { id: 'a' }, messages: [{ source: { kind: 'user' }, content: task }] },
+    async () => ({ kind: 'enter' }))
+  assert.equal(calls[0], 'demo-plugin')
+  assert.equal(calls.some(x => x.includes('secret-project')), false)
+  assert.equal(pluginManager.actions[0][0], 'install')
+  await emit('session/event', { id: 'a' }, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
+  await new Promise(resolve => setTimeout(resolve, 60))
+  assert.equal(pluginManager.actions[1][0], 'remove')
+})
+
+test('default rules identify document tasks and calculator requests without network during plan', async t => {
+  const { call, dshHome } = await fixture(t)
+  await writeFile(join(dshHome, 'auto-provision/config.json'), '{}')
+  const plan = await call('plan', { task: '帮我提取 PDF 中的表格，再用计算器验算' })
+  assert.ok(plan.matches.some(x => x.capability === 'pdf' && x.kind === 'skill'))
+  assert.ok(plan.matches.some(x => x.capability === 'dsh-calc-tool' && x.kind === 'plugin'))
+})
+
+test('tool settings validate policy values and never grant trust, redirect installs or run arbitrary packages', async t => {
+  const { call } = await fixture(t, {}, { pluginManager: manager() })
+  for (const patch of [{ pluginAfterTask: 'typo' }, { discovery: { trustedSkills: {} } }, { catalog: {} }, { reset: true }]) {
+    assert.equal((await call('config', { action: 'set', patch })).ok, false)
+  }
+  assert.equal((await call('install_plugin', { channel: 'npm', source: 'evil', rowId: 'evil' })).code, 'EUNTRUSTED')
+  assert.equal((await call('config', { action: 'set', patch: { skillAfterTask: 'delete', pluginAfterTask: 'keep' } })).ok, true)
+  assert.equal((await call('status')).skillAfterTask, 'delete')
 })

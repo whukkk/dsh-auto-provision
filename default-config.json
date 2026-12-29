@@ -8,8 +8,22 @@
   "announce": true,
   "skillScope": "",
   "maxAcquirePerTurn": 4,
-  "_comment": "默认规则只引用本机 ~/.agents/skills 里确实存在的技能。office / office-* 由宿主内置 provider 提供，永远可用，不需要下载，因此不在此列。catalog 里的 plugin 条目是示例，默认没有规则引用它，只有显式调用 provision_acquire(capabilities:['codex-web-search']) 才会启用。",
+  "discovery": {
+    "enabled": true,
+    "timeoutMs": 6000,
+    "trustedSkills": {
+      "anthropics/skills": "719bc4d770751e89b8937629f83a2f87bcdef070",
+      "obra/superpowers": "522986dabe61efd8bee711a6ffe30df679cf6195"
+    },
+    "trustedPlugins": { "dsh-calc-tool@0.1.0": "yhy854/dsh-calc-tool" }
+  },
   "rules": [
+    {"id":"discover-pdf","description":"PDF 处理","when":{"anyKeywords":["pdf","便携式文档"],"neverKeywords":["不用 pdf","不要处理 pdf"]},"minScore":1,"capabilities":[{"id":"pdf","kind":"skill"}]},
+    {"id":"discover-docx","description":"Word 文档","when":{"anyKeywords":["docx","word 文档","word文档"],"neverKeywords":[]},"minScore":1,"capabilities":[{"id":"docx","kind":"skill"}]},
+    {"id":"discover-xlsx","description":"Excel 表格","when":{"anyKeywords":["xlsx","excel"],"neverKeywords":[]},"minScore":1,"capabilities":[{"id":"xlsx","kind":"skill"}]},
+    {"id":"discover-pptx","description":"演示文稿","when":{"anyKeywords":["pptx","powerpoint","幻灯片","演示文稿"],"neverKeywords":[]},"minScore":1,"capabilities":[{"id":"pptx","kind":"skill"}]},
+    {"id":"discover-mcp-builder","description":"开发 MCP 服务","when":{"anyKeywords":["mcp server","开发 mcp","创建 mcp","mcp 服务端"],"neverKeywords":[]},"minScore":1,"capabilities":[{"id":"mcp-builder","kind":"skill"}]},
+    {"id":"discover-dsh-calc-tool","description":"计算器工具","when":{"anyKeywords":["用计算器","算术验算","批量验算","use a calculator","use calculator"],"neverKeywords":["不用计算器","不要用计算器","不要使用计算器"]},"minScore":1,"capabilities":[{"id":"dsh-calc-tool","kind":"plugin"}]},
     {
       "id": "frontend-design",
       "description": "前端界面设计、样式打磨、页面重构",
@@ -113,12 +127,12 @@
       "path": "{{AGENTS_HOME}}/skills/code-review",
       "description": "标准与规格双轴代码审查"
     },
-    "codex-web-search": {
+    "dsh-calc-example": {
       "kind": "plugin",
       "channel": "npm",
-      "package": "@dhicoc/dsh-codex-web-search-mcp",
-      "rowId": "codex-web-search-mcp",
-      "description": "示例插件：任务结束会被停用。默认无规则引用，需显式 acquire。"
+      "package": "dsh-calc-tool@0.1.0",
+      "rowId": "dsh-calc-tool",
+      "description": "本地指定来源示例"
     }
   }
 }
