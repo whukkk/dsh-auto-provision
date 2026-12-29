@@ -1,303 +1,127 @@
-# dsh-auto-provision
+# DSH Auto Provision
 
-按任务自动准备能力：任务需要什么技能就装什么技能，需要什么插件就装什么插件；
-**任务结束后插件自动停用，技能永久保留。**
+让 DeepSeek Harness 按任务准备插件和技能。比如发出「提取这份 PDF 的内容，用计算器验算总数」，插件会匹配 `pdf` 技能和 `dsh-calc-tool` 插件，复用已有能力，缺少时从可信来源安装。
 
-> Task-scoped capability provisioning for DeepSeek Harness. Skills accumulate
-> permanently; plugins are leased and switched off when the task ends.
-
----
-
-## 它解决什么问题
-
-DSH 的插件是全量加载的：装了 40 个插件，每次启动就是 40 个插件在跑；装了 100 个技能，
-每轮对话的技能目录就有 100 条。于是两个常见的两难：
-
-- **想要某项能力，但不想让它一直占着资源**——比如只在一个项目里用的 MCP 插件。
-- **想要某个技能，但不想每次都要手动装**——技能这东西装一次就长期有用，
-  只是「想不起去装」。
-
-这个插件把两件事拆开处理：
-
-| 类型 | 装上之后 | 任务结束 | 下次再用 |
-| --- | --- | --- | --- |
-| **技能 skill** | 复制进共享技能库，立即可见 | **保留** | 已经在库里，直接用 |
-| **插件 plugin** | 装包 + 在补丁层启用 | **停用**（`disabled: true`） | 重新启用，秒级 |
-
-技能是**资产**，越攒越多；插件是**租来的能力**，用完归还。
-
----
-
-## 两条硬规则
-
-1. **技能永不删除。** `release` 对技能是无操作，只记一行日志。
-   设计上不存在「删掉用户技能」的代码路径。
-2. **插件只停用，不卸载。** 任务结束时写的是 profile 补丁层的一条
-   `- id: <rowId>` + `disabled: true`；`node_modules` 不动，
-   `dsh.profile.bundles` 不动。所以重新启用是热生效的，不需要重装。
-
----
-
-## 任务结束怎么判定
-
-监听 `session/event`：
-
-```
-turn/start  ->  取消待执行的回收
-turn/end + reason.kind === 'completed'  ->  起一个 graceMs 计时器
-计时器到期  ->  回收该 session 的全部租约
-```
-
-**为什么要有宽限期**：一轮对话结束时不该立刻把能力卸掉——用户可能马上追问。
-默认 5 秒内用户继续说话，租约就保留；超过 5 秒才真正回收。
-
-**为什么只认 `completed`**：`aborted` / `error` 结束的轮次通常会立刻重试，
-这时候把能力拆掉，重试反而缺东西。只有正常完成才算「任务做完了」。
-
----
-
-## 技能为什么「装完立即可见」
-
-这不是本插件的功劳，是 DSH 本来就有的能力，实测确认：
-
-- `dsh-skill-filesystem` 用 chokidar 监听技能根目录（`depth: 1`，200ms 稳定阈值）
-- 变化 → `queueMicrotask` → `invalidate()` → revision+1、清缓存、发 `skills/change`
-- `dsh-tool-skill` 在**每个 `agent/pre-step`** 重算 `ctx.skills.snapshot()` 并比对 digest，
-  变了就注入一条「技能目录已更新」的完整替换目录
-
-还有一条更快的路径：DSH 的 `write` / `edit` 工具会触发 `fs/observed` → 直接
-invalidate，**完全不等 watcher**。
-
-结论：**复制完 SKILL.md，当前会话的下一次模型调用就能看到它，不用重启、不用新开会话。**
-
----
-
-## 安装
-
-### 方式一：作为 profile bundle（推荐）
-
-```bash
-# 在你的 DSH 安装目录下
-dsh plugin --profile desktop add dsh-auto-provision
-```
-
-桌面端请用应用内的 **设置 → 插件** 安装，它管理的是 `profiles/desktop`。
-
-### 方式二：手工挂载
-
-把下面这段抄进 `$DSH_HOME/profiles/<profile>/cordis.patch.yml`：
-
-```yaml
-- insert:
-    - id: auto-provision
-      name: 'dsh-auto-provision'
-      config: {}
-```
-
-然后重启宿主。
-
----
-
-## 配置
-
-生效配置 = 内置默认 → `<DSH_HOME>/auto-provision/config.json` → 插件 config 块，
-逐层深合并。**数组是替换不是拼接**：你自己写了 `rules`，就完全用你的。
-
-改配置不需要重启：下一次 `getConfig()` 会重新读文件。
-
-### 顶层字段
-
-| 字段 | 默认 | 说明 |
+| 任务结束后 | 默认 | 其他选择 |
 | --- | --- | --- |
-| `enabled` | `true` | 总开关。关掉后工具仍在，但 acquire 直接拒绝 |
-| `autoAcquire` | `true` | 是否在用户消息进入时**自动**匹配并获取。关掉则只能显式调工具 |
-| `graceMs` | `5000` | 任务结束后等多久回收 |
-| `skillScope` | `""` | `""` = `$DSH_HOME/skills`（全局持久）；或传 workspace 路径装到 `<ws>/.dsh/skills` |
-| `maxAcquirePerTurn` | `4` | 单轮最多自动装几个，防止一次话题触发一大片 |
-| `profileDir` | 自动探测 | 补丁层所在的 profile 目录；探测不到时手工指定 |
-| `announce` | `true` | 是否在日志里记录准备过程 |
+| 插件 | 停用，保留安装包 | 保持启用、卸载本次新装的包 |
+| 技能 | 保留 | 删除本次新装且未修改的技能 |
 
-### 规则
+清理会等到同一宿主里最后一个使用者释放。已经启用的插件、原有技能、使用中修改过的技能不会被自动删除。
 
-```jsonc
+## 安装与升级
+
+需要 Node.js 22.5+ 及 DSH。本版在 DSH 0.2.2-rc.1 的独立 Web profile 上做过安装与卸载验证。新装插件和整包卸载需要宿主提供 `pluginManager`。本项目没有运行时 npm 依赖。
+
+1. 登录有仓库访问权的 GitHub 账号，从 [v0.2.0 发布页](https://github.com/whukkk/dsh-auto-provision/releases/tag/v0.2.0) 下载 `dsh-auto-provision-0.2.0.tgz`。
+2. Desktop 在应用的插件管理里选择本地安装包。Web 用户在下载目录运行下面的 PowerShell 命令。使用其他 profile 时替换 `web`。
+3. 检查插件已启用。若宿主显示需要重启，重启对应的 DSH 实例。
+
+```powershell
+$pkg = (Resolve-Path .\dsh-auto-provision-0.2.0.tgz).Path
+dsh plugin --profile web add $pkg --ignore-scripts
+```
+
+升级前备份原配置。已自定义 `rules` 的用户会继续使用自己的规则。要使用新增的文档和计算器规则，请从 [默认配置](default-config.json) 合并需要的条目，也可以在对话中直接点名能力。如果同一个插件已作为 bundle 安装，请勿再次手工插入同名行。
+
+## 试用
+
+开启后可以直接对 DSH 说以下几句话。
+
+- 「先关闭自动获取，保留手动工具。」下一轮再说「用 provision_plan 预览分析 Excel 数据需要什么。」预览后可重新打开自动获取。
+- 「请用 skill:pdf 提取报价单里的文本。」
+- 「请用 plugin:dsh-calc-tool 验算这组算式。」
+- 「用 provision_status 查看本轮准备了什么，有没有需要重启的插件。」
+- 「把任务结束后的插件策略设为卸载，技能策略设为删除。用 provision_config 保存。」
+
+也可以直接让模型用下面的参数调用 `provision_config`。
+
+```json
 {
-  "id": "office-documents",
-  "description": "Word / Excel / PowerPoint / PDF 相关任务",
-  "when": {
-    "anyKeywords": ["excel", "表格", "pdf"],      // 子串命中，每个 +1
-    "anyPatterns": ["\\b(docx|pptx|xlsx)\\b"],    // 正则命中，每个 +2
-    "workspaceGlobs": ["**/reports/**"],          // workspace 路径命中，+2
-    "neverKeywords": ["别看表格"]                  // 命中任一 → 整条否决
-  },
-  "minScore": 2,                                  // 低于阈值不算命中
-  "capabilities": [
-    { "id": "office", "kind": "skill", "lifetime": "persistent" },
-    { "id": "office-xlsx", "kind": "skill" }
-  ]
+  "action": "set",
+  "patch": { "pluginAfterTask": "uninstall", "skillAfterTask": "delete" }
 }
 ```
 
-`neverKeywords` 是逃生舱，优先级最高——用户说「别看表格」时，即使同一句里
-还有「excel」也不会触发。
+## 设置
 
-匹配结果带**证据**：`provision_plan` 会告诉你哪个关键词、哪条正则、哪个 glob 命中了，
-以及哪条规则因为否决词或分数不够被压掉。装了什么、为什么装，都能查。
+配置文件位于 `$DSH_HOME/auto-provision/config.json`。未指定 `DSH_HOME` 时使用用户目录下的 `.dsh`。也可以将下列内容合并到原 JSON 文件。
 
-### 能力目录
-
-`catalog` 是「能力 id → 从哪来」的注册表，规则只引用 id：
-
-```jsonc
+```json
 {
-  "catalog": {
-    "office-xlsx": {
-      "kind": "skill",
-      "channel": "local",                       // local | npm | github
-      "path": "{{DSH_BUNDLED_SKILL_DIR}}/office-xlsx"
+  "enabled": true,
+  "autoAcquire": true,
+  "pluginAfterTask": "disable",
+  "skillAfterTask": "keep",
+  "graceMs": 5000,
+  "maxAcquirePerTurn": 4
+}
+```
+
+| 字段 | 说明 |
+| --- | --- |
+| `pluginAfterTask` | `disable` 停用，`keep` 保持启用，`uninstall` 卸载本次安装的插件。原来已安装但停用的包在卸载策略下恢复停用 |
+| `skillAfterTask` | `keep` 保留，`delete` 仅删除本次新增且文件指纹未变化的副本 |
+| `enabled` | 总开关。关闭后仍可查看状态、调整设置、释放已有任务 |
+| `autoAcquire` | 是否在用户消息进入时自动匹配。关闭时仍可手动搜索和安装 |
+| `graceMs` | 正常完成后等待毫秒数，期间继续追问可沿用当前资源 |
+| `maxAcquirePerTurn` | 一次自动匹配或一次批量获取调用的数量上限，默认 4，最大 32 |
+| `skillScope` | 留空安装到 `$DSH_HOME/skills`，本地配置工作区路径可改到该目录的 `.dsh/skills` |
+| `discovery.enabled` | 关闭自动联网查找。要完全禁止安装，请关闭 `enabled`。直接配置的远程包仍可能联网 |
+| `discovery.timeoutMs` | 单次查询超时，默认 6000 毫秒 |
+
+配置优先级依次为内置默认、用户 JSON、profile 的插件 config。后者优先，对象合并，数组整体替换。清理策略在首次获取资源时确定，后续修改适用于新获取的资源。配置损坏时暂停安装，避免覆盖原文件。
+
+## 如何找到合适的能力
+
+1. 用本地规则匹配用户消息。支持关键词、正则、工作区路径和排除词。也可写 `skill:名称` 或 `plugin:名称`。包含「不要自动安装」等明确拒绝词时跳过匹配。未匹配的任务可点名能力或扩展规则。
+2. 优先复用技能目录里的副本或本地 `catalog` 明确指定的来源。已有目录条目代表用户预先指定的安装路径或包，直接使用。未指定来源或本地源缺失时进入联网发现。
+3. 依次查 DSH 市场、GitHub、外部市场。DSH 支持宿主索引和 dshmarket 社区目录。即使第一步命中，仍查询 GitHub。外部插件源为 npm，技能源为 skills.sh。自动匹配只发送能力名，查询不会上传任务正文和附件。
+4. 只有本地信任列表匹配且 GitHub 核验成功的发现结果可以自动安装。其他结果供查看。GitHub 搜索限流时仍会尝试直接核对指定仓库或提交。网络失败可在搜索结果的 `warnings` 和日志中查看。
+
+内置信任项为固定提交的 `anthropics/skills`、`obra/superpowers`，以及 `yhy854/dsh-calc-tool` 对应的 npm 包 `dsh-calc-tool@0.1.0`。详情见 [default-config.json](default-config.json)。使用第三方插件或技能前请评估其权限和许可证。版本固定和文件校验无法保证第三方代码行为安全。
+
+### 扩展规则和可信来源
+
+在本地配置中合并需要的字段。下方示例中的仓库与提交是占位值。新增规则应追加到原有数组中。
+
+```json
+{
+  "rules": [
+    {
+      "id": "report",
+      "when": { "anyKeywords": ["整理周报"], "neverKeywords": ["不用周报插件"] },
+      "capabilities": [{ "id": "dsh-report", "kind": "plugin" }]
+    }
+  ],
+  "discovery": {
+    "trustedPlugins": {
+      "dsh-report@1.2.3": "owner/dsh-report",
+      "dsh-git-only@1.0.0": "owner/repo#0123456789abcdef0123456789abcdef01234567"
     },
-    "my-search-mcp": {
-      "kind": "plugin",
-      "channel": "npm",
-      "package": "@scope/dsh-mcp-search",
-      "rowId": "mcp-search"                     // 补丁层里的行 id
+    "trustedSkills": {
+      "owner/skills": "0123456789abcdef0123456789abcdef01234567"
     }
   }
 }
 ```
 
-路径支持占位符：`{{DSH_HOME}}`、`{{AGENTS_HOME}}`、`{{DSH_BUNDLED_SKILL_DIR}}`、`~`。
+npm 插件用包名和精确版本，GitHub 独有的插件还需加 40 位提交 ID，仓库根目录的 package.json 必须匹配包名、版本和 DSH bundle。GitHub 技能支持仓库根目录、`skills/<名称>`、`skills/.curated/<名称>` 或 `<名称>` 下的 SKILL.md。把对应信任项的值设成 `null` 可关闭该内置来源。请勿将账号令牌放入配置。
 
----
+## 运行与排错
 
-## 工具
+- 默认匹配文档、网页开发、测试、浏览器自动化、代码审查、MCP 开发和计算器等场景。没有匹配的任务可以让模型调用 `provision_search` 查询公开英文名称，再用 `provision_acquire` 指定能力。
+- `turn/end` 的原因是 `completed` 时开始倒计时。中断、错误保留资源供重试，会话销毁或 `provision_release` 会立即释放。跨进程、进程崩溃或强制退出后的自动回收没有保证。
+- 新安装的工具可能在下一次模型调用时才可见。宿主不支持热加载时会报告 `needsRestart`。缺少原生插件管理器时仅允许切换能确认归属的已有行。
+- 日志位于 `$DSH_HOME/auto-provision/log.ndjson`。若发现匹配异常，先关闭自动获取，再用 `provision_plan` 查看命中证据。回退时先释放任务，禁用新版并重新安装此前的包，恢复备份配置。
+- [工具和行为契约](CONTRACT.md) · [MIT 许可证](LICENSE)
 
-装好后模型可调用六个工具：
+## 开发验证
 
-| 工具 | 作用 |
-| --- | --- |
-| `provision_plan` | **只看不装**：这个任务会准备什么，命中证据是什么 |
-| `provision_acquire` | 按任务或按 id 获取能力，并挂到租约上 |
-| `provision_release` | 立刻结束任务、停用插件（一般不用手动调） |
-| `provision_status` | 当前租约、目录、规则一览 |
-| `provision_config` | 读 / 改 / 重置配置 |
-| `provision_install_skill` | 单独装一个技能，不建租约 |
-| `provision_install_plugin` | 单独装一个插件 |
-
-典型用法：
-
-```
-provision_plan    task: "帮我把这份 excel 转成 pdf"
-                  → 命中 office-documents（excel+表格+pdf，score 6）
-                  → 准备 office / office-xlsx / office-export-pdf
-
-provision_acquire task: "帮我把这份 excel 转成 pdf"
-                  → 复制三个技能进 $DSH_HOME/skills
-                  → 当前会话下一次模型调用就能用
-```
-
----
-
-## 自动模式 vs 手动模式
-
-**自动**（`autoAcquire: true`，默认）：用户发消息时，在 `agent/pre-step` 里匹配规则并
-先一步把能力备好，模型不用记得调工具。
-
-**手动**：设 `autoAcquire: false`，模型只在需要时显式调 `provision_acquire`。
-适合你想先看清楚再装、或者关键词容易误命中的场景。
-
-自动模式有 `maxAcquirePerTurn` 兜底，避免一句话触发装 20 个技能。
-
----
-
-## Plugin 的启用/停用是怎么生效的
-
-DSH 的 profile 是「bundle 层 + 用户补丁层」组合出来的，补丁层是顶层 YAML 数组：
-
-```yaml
-- id: mcp-search
-  name: '@scope/dsh-mcp-search'
-  disabled: true
-```
-
-- `disabled: true` → 该 loader 行不加载
-- `disabled: false` → 强制启用下层已经停用的行
-
-profile 配置文件的 watcher（HMR）约 1 秒内重新组合，**已存在的行**开关不需要重启。
-补丁层在启动时也会重新应用，所以选择能跨重启保留。
-
-### 三个已知陷阱，本插件都处理了
-
-1. **同一行 id 可以出现多次，文件靠后的条目赢。** 所以 `enableRow` 不光删 `disabled: true`
-   块，还会检查后面有没有另一条把它压住；有就补一条 `disabled: false`。
-2. **文件只剩注释会让 profile 起不来。** DSH 要求顶层是 YAML 数组，
-   所以清理干净的最后一刻会补回 `[]` 占位。
-3. **宿主基础设施行不能碰。** `@deepseek-ai/dsh-tool`、`dsh-agent`、
-   `cordis-plugin-*` 之类关掉会把宿主自己弄死；这些行一律拒绝写入并返回 `EPATCH_PROTECTED`。
-
-另外：**新装的插件需要重启**才能进组合（HMR 只管已经存在的行）。
-这一点 `install_plugin` 会如实返回 `needsRestart: true`，不会假装热加载好了。
-
----
-
-## 安全边界
-
-| 操作 | 会不会做 |
-| --- | --- |
-| 删除技能 | **不会**，代码里没有这条路径 |
-| 卸载插件 | 不会（只停用） |
-| 改 `node_modules` | 只在安装时新增，不删 |
-| 改 `dsh.profile.bundles` | 只在首次安装时追加一次 |
-| 停用宿主基础设施行 | **不会**，直接拒绝 |
-| 在补丁层非法时硬写 | **不会**，解析失败就整体拒绝 |
-| 装来源不明的技能 | 只在 `catalog` 里显式列出的来源 |
-
----
-
-## 状态与日志
-
-- 配置：`<DSH_HOME>/auto-provision/config.json`
-- 日志：`<DSH_HOME>/auto-provision/log.ndjson`（每次 acquire / release / 配置变更一行）
-
-```bash
-tail -f ~/.dsh/auto-provision/log.ndjson
-```
-
----
-
-## 限制
-
-- **已装插件的开关不需要重启**：profile 配置文件的 watcher（HMR）约 1 秒内重新组合，
-  Desktop 与 `dsh web` 都走同一个 `runProfile`。但**首次安装**若改变了 bundle 组合，
-  该次可能仍需重启才能把新行加载进来；`install_plugin` 会如实返回 `needsRestart: true`。
-- **`turn/end` 只有 `completed` 才回收。** DSH 记录了 7 种结束原因（completed / aborted /
-  blocked / error / max-tokens / interrupted / forked）。其余 6 种都意味着这轮被中途打断、
-  通常会立刻重试或由 steering 继续，此时拆掉能力会让重试缺工具，所以租约保留到下一次
-  正常完成或会话销毁。
-- **npm / github 渠道需要 pnpm 和网络**，超时 180 秒。
-- **技能名字必须 kebab-case。** 不合法的技能 DSH 会静默丢弃，所以本插件在写盘前就拒绝。
-
----
-
-## 开发
-
-```bash
-cd dsh-auto-provision
+```sh
+npm ci --ignore-scripts
 npm test
+npm run test:isolated
+npm audit
+npm pack --ignore-scripts
 ```
-
-`npm test` 走 Node 的进程内测试隔离（`--experimental-test-isolation=none`），
-在禁止创建子进程的沙箱里也能跑。普通环境可以用 `npm run test:isolated`
-走标准的每文件子进程隔离，结果一致：**133 个测试全绿**。
-
-调研报告（含 DSH 内部 API 的逐行证据）：
-
-- [docs/research-plugin-lifecycle.md](../docs/research-plugin-lifecycle.md) — 事件总线、
-  热开关、安装通道、最小插件骨架
-- [docs/research-skills.md](../docs/research-skills.md) — 技能发现优先级、
-  运行期刷新链、下载渠道实测
-
-接口契约见 [CONTRACT.md](CONTRACT.md)。
-
-## License
-
-MIT
