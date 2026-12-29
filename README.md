@@ -1,13 +1,28 @@
-# DSH Auto Provision
+<h1 align="center">让 DSH 按需安装插件和技能</h1>
 
-DSH Auto Provision 是一款 DeepSeek Harness（DSH）插件。它会根据任务自动查找并安装所需的插件和技能（Skills），任务结束后按你的设置清理。
+<p align="center">DSH Auto Provision 是一款开源的 DeepSeek Harness 插件。<br>
+它根据任务描述自动查找并安装所需的插件和技能，用完后按你的设置保留或清理。</p>
 
-## 主要功能
+<p align="center">
+  <strong><a href="https://github.com/whukkk/dsh-auto-provision/releases/download/v0.2.0/dsh-auto-provision-0.2.0.tgz">下载插件</a></strong> ·
+  <strong><a href="#安装与升级">安装指南</a></strong> ·
+  <a href="#试用">使用示例</a> ·
+  <a href="#设置">配置说明</a>
+</p>
 
-- 根据任务描述和自定义规则**自动匹配插件和技能**，也可以在对话里直接指定名称。
-- 优先使用本地已有的工具。需要联网时，依次查询 DSH 市场、GitHub 和外部市场（npm、skills.sh），**只从可信来源自动安装**。
-- 关闭自动安装后，可以**先预览匹配结果**，再决定装哪些。安装后可查看使用状态和重启提示。
-- **分别设置插件和技能的清理方式**。同一个 DSH 实例里的多个会话共用某个工具时，等最后一个会话用完再清理。
+## 用 DSH Auto Provision 能做什么
+
+### 根据任务自动安装工具
+
+直接描述任务，或在对话里指定插件和技能的名称。DSH Auto Provision 优先使用本地已有的工具，缺少时依次查询 DSH 市场、GitHub 和外部市场（npm、skills.sh），只从可信来源自动安装。你也可以[自定义匹配规则和可信来源](#扩展规则和可信来源)。
+
+### 先看匹配结果，再决定装什么
+
+关闭自动安装后，用 `provision_plan` 预览任务会匹配哪些插件和技能。安装后，用 `provision_status` 查看当前会话正在使用的工具，以及哪些插件需要重启才能生效。
+
+### 设置任务结束后的清理方式
+
+插件和技能可以分开设置。如果同一个 DSH 实例里还有其他会话在使用某个工具，清理会等到最后一个会话用完。
 
 | 任务结束后 | 默认 | 其他选择 |
 | --- | --- | --- |
