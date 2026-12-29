@@ -6,7 +6,7 @@
   },
   "description": {
     "en": "Find and install DSH plugins and skills for a task with configurable cleanup.",
-    "zh-cn": "按任务查找并安装 DSH 插件与技能，可选择任务完成后的处理方式。"
+    "zh-cn": "DSH 用到哪些插件和技能，就自动安装哪些。用完后怎么处理，由你设置。"
   },
   "metadata": {
     "categories": {
@@ -29,7 +29,7 @@
       },
       "description": {
         "en": "Search DSH, GitHub and external markets, install trusted capabilities and choose whether to keep, disable or remove them.",
-        "zh-cn": "从 DSH 市场、GitHub 和外部市场查找能力，自动安装可信来源。任务结束后插件可保留、停用或卸载，技能可保留或删除。"
+        "zh-cn": "从 DSH 市场、GitHub 和外部市场查找插件和技能，只自动安装来自可信来源的工具。用完后，插件可以保持启用、停用或卸载，技能可以保留或删除。"
       },
       "author": "whukkk",
       "homepage": "https://github.com/whukkk/dsh-auto-provision#readme",
