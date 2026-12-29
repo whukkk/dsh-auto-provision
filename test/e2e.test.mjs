@@ -340,3 +340,54 @@ test('e2e: provision_config 改动立即生效，不用重启', async () => {
     await rm(home.root, { recursive: true, force: true })
   }
 })
+
+async function fixture(t, options = {}, services = {}) {
+  const home = await makeHome()
+  const fake = makeCtx()
+  fake.ctx.get = key => services[key]
+  const dispose = apply(fake.ctx, { dshHome: home.dshHome, profileDir: home.profileDir, ...options })
+  t.after(async () => {
+    await dispose()
+    await rm(home.root, { recursive: true, force: true, maxRetries: 3 })
+  })
+  const call = async (name, input = {}, session = 'a') => JSON.parse(
+    await fake.tools.find(x => x.name === 'provision_' + name).execute(input, { agent: { id: 'agent-' + session, session: { id: session } } }),
+  )
+  return { ...home, ...fake, call, skill: join(home.dshHome, 'skills', 'demo-skill', 'SKILL.md') }
+}
+
+test('temporary skills survive concurrent sessions until the last release', async t => {
+  const { call, skill } = await fixture(t, { skillAfterTask: 'delete' })
+  const results = await Promise.all(['a', 'b'].map(s => call('acquire', { task: 'demo-task' }, s)))
+  assert.ok(results.every(r => r.ok), JSON.stringify(results))
+  await call('release', {}, 'a')
+  assert.match(await readFile(skill, 'utf8'), /Body/)
+  await call('release', {}, 'b')
+  await assert.rejects(readFile(skill), { code: 'ENOENT' })
+})
+
+test('temporary mode preserves pre-existing skills and edits, including extra files', async t => {
+  const { call, skill } = await fixture(t, { skillAfterTask: 'delete' })
+  await call('acquire', { task: 'demo-task' })
+  const note = join(skill, '..', 'mine.txt')
+  await writeFile(note, 'mine')
+  await call('release')
+  assert.equal(await readFile(note, 'utf8'), 'mine')
+  await call('acquire', { task: 'demo-task' })
+  await call('release')
+  assert.match(await readFile(skill, 'utf8'), /Body/)
+})
+
+test('only real DSH user messages trigger automation, and tools use the host session', async t => {
+  const { emit, skill, call } = await fixture(t, { skillAfterTask: 'delete' })
+  const step = kind => emit('agent/pre-step', {
+    agent: { id: 'worker', session: { id: 'a' } },
+    messages: [{ role: 'user', source: { kind }, content: [{ type: 'text', text: 'demo-task' }] }],
+  }, async () => ({ kind: 'enter' }))
+  await step('skill-invocation')
+  await assert.rejects(readFile(skill), { code: 'ENOENT' })
+  await step('user')
+  assert.equal((await call('status')).leases.length, 1)
+  await call('release')
+  await assert.rejects(readFile(skill), { code: 'ENOENT' })
+})

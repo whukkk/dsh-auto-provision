@@ -1,5 +1,7 @@
 {
-  "version": 1,
+  "version": 2,
+  "pluginAfterTask": "disable",
+  "skillAfterTask": "keep",
   "enabled": true,
   "graceMs": 5000,
   "autoAcquire": true,

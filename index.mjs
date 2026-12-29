@@ -1,28 +1,4 @@
-/**
- * dsh-auto-provision — host half.
- *
- * Task-scoped capability provisioning for DeepSeek Harness.
- *
- * The contract this plugin implements:
- *
- *   - SKILLS PERSIST. A skill acquired for a task is copied into the shared
- *     skill library and stays there forever. DSH re-discovers the skill
- *     directory on the same turn the copy lands, so the very next model call
- *     already sees it — no restart, no new session. The library grows as you
- *     work, which is the point.
- *
- *   - PLUGINS ARE LEASED. A plugin acquired for a task is switched off again
- *     when the task ends, so a one-off capability does not keep loading
- *     forever. "Switched off" means a `disabled: true` row in the profile's
- *     patch layer — never an uninstall, never a bundle-list edit. The package
- *     stays on disk so re-enabling is instant.
- *
- * How "task end" is detected: the `session/event` feed. `turn/start` cancels
- * a pending release; `turn/end` with `reason.kind === 'completed'` starts a
- * grace timer. If the user keeps talking inside that window the lease is kept.
- *
- * @module dsh-auto-provision
- */
+/** Task-scoped skill and plugin provisioning for DeepSeek Harness. */
 
 import { join, resolve } from 'node:path'
 import { mkdir, readFile, readdir, appendFile, rm, rename, writeFile } from 'node:fs/promises'
@@ -38,7 +14,8 @@ import {
 import { compileRules, matchTask } from './lib/rules.js'
 import { createLifecycle } from './lib/lifecycle.js'
 import { readPatchState, disableRow, enableRow } from './lib/patch-layer.js'
-import { installSkill } from './lib/install-skill.js'
+import { createResources, temporarySkill } from './lib/resources.js'
+import { installSkill, skillRootFor } from './lib/install-skill.js'
 import { installPlugin } from './lib/install-plugin.js'
 import { buildTools } from './lib/tools.js'
 
@@ -109,6 +86,7 @@ async function resolveProfileDir(config, dshHome) {
 
 /** Plugin entry. */
 export function apply(ctx, rawConfig = {}) {
+  const resources = createResources()
   const disposers = []
   let disposed = false
 
@@ -180,9 +158,6 @@ export function apply(ctx, rawConfig = {}) {
     return {
       ...entry,
       kind,
-      // Skills always persist — accumulating the library is the whole point.
-      // A plugin defaults to ephemeral, so a one-off need does not stick.
-      lifetime: kind === 'skill' ? 'persistent' : (ruleCap?.lifetime ?? 'ephemeral'),
       rowId: entry.rowId ?? id,
     }
   }
@@ -218,14 +193,6 @@ export function apply(ctx, rawConfig = {}) {
       return installPlugin({ ...spec, profileDir: profile.dir }, { dshHome })
     },
 
-    /**
-     * Acquire one capability for a session.
-     *
-     * Skills: install into the persistent library if missing. There is no
-     * release path for a skill — that is the feature.
-     * Plugins: install if missing, then ensure the patch row is ENABLED so the
-     * lease has something to switch off at task end.
-     */
     async acquire(sessionId, capabilityId, { why = '' } = {}) {
       const config = await getConfig()
       const cap = capabilityDef(config, capabilityId)
@@ -234,28 +201,30 @@ export function apply(ctx, rawConfig = {}) {
       }
 
       if (cap.kind === 'skill') {
-        const installed = await provisioner.installSkill({
-          channel: cap.channel,
-          path: cap.channel === 'local' ? cap.path : undefined,
-          package: cap.channel === 'local' ? undefined : cap.package,
-          name: capabilityId,
-          overwrite: false,
+        const root = skillRootFor(config.skillScope, { dshHome })
+        return resources.acquire(sessionId, capabilityId, join(root, capabilityId), async () => {
+          const installed = await installSkill({
+            scope: config.skillScope,
+            channel: cap.channel,
+            path: cap.path,
+            package: cap.package,
+            name: capabilityId,
+            overwrite: false,
+          }, { dshHome })
+          if (!installed.ok) return installed
+          const cleanup = config.skillAfterTask === 'delete' ? await temporarySkill(root, installed) : undefined
+          return {
+            ok: true, kind: 'skill', cleanup, path: installed.targetPath,
+            lifetime: cleanup ? 'ephemeral' : 'persistent', skipped: installed.skipped,
+          }
         })
-        if (!installed.ok) return installed
-        return {
-          ok: true,
-          kind: 'skill',
-          id: capabilityId,
-          lifetime: 'persistent',
-          path: installed.targetPath,
-          skipped: installed.skipped === true,
-        }
       }
 
       const profile = await lastProfile()
       if (!profile.ok) return profile
       const patchPath = join(profile.dir, 'cordis.patch.yml')
 
+      return resources.acquire(sessionId, capabilityId, patchPath + ':' + cap.rowId, async () => {
       const plug = await installPlugin({
         channel: cap.channel === 'local' ? 'npm' : cap.channel,
         package: cap.package,
@@ -279,10 +248,12 @@ export function apply(ctx, rawConfig = {}) {
         kind: 'plugin',
         id: capabilityId,
         rowId: cap.rowId,
-        lifetime: cap.lifetime,
+        cleanup: () => disableRow(patchPath, cap.rowId, { packageName: plug.packageName }),
+        lifetime: 'ephemeral',
         needsRestart: plug.needsRestart === true,
         patchPath,
       }
+      })
     },
 
     /** Snapshot of live leases — read-only. */
@@ -312,19 +283,10 @@ export function apply(ctx, rawConfig = {}) {
     },
 
     async onRelease(lease, reason) {
-      const config = await getConfig()
-      const cap = capabilityDef(config, lease.capability.id)
-      if (cap === undefined) return { ok: true, skipped: 'unknown-capability' }
-      if (cap.kind === 'skill') {
-        // Skills persist by design: never touch the library on release.
-        log(`release skipped for skill ${cap.id} (skills are permanent)`)
-        return { ok: true, skipped: 'skill-persists' }
-      }
-      const profile = await resolveProfileDir(config, dshHome)
-      if (!profile.ok) return profile
-      const r = await disableRow(join(profile.dir, 'cordis.patch.yml'), cap.rowId, { packageName: cap.package })
-      log(`release plugin ${cap.id} (${cap.rowId}) reason=${reason} -> ${r.ok ? 'ok' : r.code}`)
-      return r
+      const id = lease.capability.id
+      const result = await resources.release(lease.sessionId, id)
+      log(`release ${id} reason=${reason} -> ${result.action ?? result.skipped ?? result.code ?? 'ok'}`)
+      return result
     },
 
     // Lazy so a runtime `graceMs` change applies to the very next turn.
@@ -385,7 +347,7 @@ export function apply(ctx, rawConfig = {}) {
       const d = target.on('agent/pre-step', async ({ agent, messages }, next) => {
         const decision = await next()
         if (disposed || decision?.kind === 'reject') return decision
-        const config = cachedConfig ?? (await getConfig())
+        const config = await getConfig()
         if (!config.enabled || !config.autoAcquire) return decision
         const text = lastUserText(messages)
         if (!text) return decision
@@ -469,7 +431,7 @@ export function apply(ctx, rawConfig = {}) {
       }
     }
     disposers.length = 0
-    void lifecycle.dispose()
+    return lifecycle.dispose()
   }
 }
 
@@ -482,7 +444,7 @@ function lastUserText(messages) {
   if (!Array.isArray(messages)) return ''
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     const m = messages[i]
-    if (!m || m.role !== 'user') continue
+    if (!m || (m.source ? m.source.kind !== 'user' : m.role !== 'user')) continue
     const { content } = m
     if (typeof content === 'string') return content
     if (Array.isArray(content)) {
