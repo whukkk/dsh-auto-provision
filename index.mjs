@@ -13,10 +13,9 @@ import {
 } from './lib/config.js'
 import { compileRules, matchTask } from './lib/rules.js'
 import { createLifecycle } from './lib/lifecycle.js'
-import { readPatchState, disableRow, enableRow } from './lib/patch-layer.js'
+import { prepareBundle, packageIdentity } from './lib/bundles.js'
 import { createResources, temporarySkill } from './lib/resources.js'
 import { installSkill, skillRootFor } from './lib/install-skill.js'
-import { installPlugin } from './lib/install-plugin.js'
 import { buildTools } from './lib/tools.js'
 
 export const name = 'auto-provision'
@@ -86,6 +85,7 @@ async function resolveProfileDir(config, dshHome) {
 
 /** Plugin entry. */
 export function apply(ctx, rawConfig = {}) {
+  const service = key => ctx.get?.(key)
   const resources = createResources()
   const disposers = []
   let disposed = false
@@ -186,11 +186,11 @@ export function apply(ctx, rawConfig = {}) {
       return installSkill({ ...spec, scope }, { dshHome })
     },
 
-    /** Install (and insert) one plugin into the profile. */
     async installPlugin(spec) {
-      const profile = await lastProfile()
-      if (!profile.ok) return profile
-      return installPlugin({ ...spec, profileDir: profile.dir }, { dshHome })
+      const config = await getConfig()
+      if (!config.enabled) return { ok: false, code: 'EDISABLED' }
+      const { cleanup, ...result } = await prepareBundle(service('pluginManager'), spec, 'keep', await lastProfile())
+      return result
     },
 
     async acquire(sessionId, capabilityId, { why = '' } = {}) {
@@ -220,40 +220,11 @@ export function apply(ctx, rawConfig = {}) {
         })
       }
 
-      const profile = await lastProfile()
-      if (!profile.ok) return profile
-      const patchPath = join(profile.dir, 'cordis.patch.yml')
-
-      return resources.acquire(sessionId, capabilityId, patchPath + ':' + cap.rowId, async () => {
-      const plug = await installPlugin({
-        channel: cap.channel === 'local' ? 'npm' : cap.channel,
-        package: cap.package,
-        rowId: cap.rowId,
-        profileDir: profile.dir,
-        config: cap.config,
-      })
-      if (!plug.ok) return plug
-
-      const enabled = await enableRow(patchPath, cap.rowId, {
-        packageName: cap.package,
-        // A bundled row can ship `disabled: true` on purpose. Acquiring the
-        // capability is an explicit request to have it, so force the row on
-        // rather than leaving it dark because a lower layer said "off".
-        force: true,
-      })
-      if (!enabled.ok) return enabled
-
-      return {
-        ok: true,
-        kind: 'plugin',
-        id: capabilityId,
-        rowId: cap.rowId,
-        cleanup: () => disableRow(patchPath, cap.rowId, { packageName: plug.packageName }),
-        lifetime: 'ephemeral',
-        needsRestart: plug.needsRestart === true,
-        patchPath,
-      }
-      })
+      const manager = service('pluginManager')
+      const profile = manager ? null : await lastProfile()
+      const key = 'plugin:' + (packageIdentity(cap) ?? capabilityId)
+      return resources.acquire(sessionId, capabilityId, key,
+        () => prepareBundle(manager, cap, config.pluginAfterTask, profile))
     },
 
     /** Snapshot of live leases — read-only. */
@@ -268,7 +239,8 @@ export function apply(ctx, rawConfig = {}) {
   }
 
   async function lastProfile() {
-    return resolveProfileDir(cachedConfig ?? {}, dshHome)
+    const dir = service('profileContext')?.dir
+    return dir ? { ok: true, dir } : resolveProfileDir(cachedConfig ?? {}, dshHome)
   }
 
   // -------------------------------------------------------------------------

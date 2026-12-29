@@ -391,3 +391,58 @@ test('only real DSH user messages trigger automation, and tools use the host ses
   await call('release')
   await assert.rejects(readFile(skill), { code: 'ENOENT' })
 })
+
+function manager(initial) {
+  const actions = []
+  const applied = { application: 'applied', changed: true }
+  return {
+    actions, current: initial,
+    async listBundles() { return this.current ? [this.current] : [] },
+    async installBundle(spec, opts) {
+      actions.push(['install', spec, opts])
+      this.current = { name: 'demo-plugin', installed: true, enabled: true, removable: true, version: '1.2.3' }
+      return { ...applied, bundle: this.current.name, version: this.current.version }
+    },
+    async setBundleEnabled(name, enabled) {
+      actions.push(['enable', name, enabled])
+      this.current.enabled = enabled
+      return applied
+    },
+    async removeBundle(name) {
+      actions.push(['remove', name])
+      this.current = null
+      return applied
+    },
+  }
+}
+const pluginCatalog = { demo: { kind: 'plugin', package: 'demo-plugin@1.2.3', channel: 'npm' } }
+for (const policy of ['keep', 'disable', 'uninstall']) {
+  test('native bundle policy ' + policy + ' runs once on last release', async t => {
+    const pluginManager = manager()
+    const { call, profileDir } = await fixture(t, { pluginAfterTask: policy, catalog: pluginCatalog }, { pluginManager })
+    // Old host fallback would regard this as installed. The native inventory takes precedence.
+    await mkdir(join(profileDir, 'node_modules', 'demo-plugin'), { recursive: true })
+    for (const session of ['a', 'b']) assert.ok((await call('acquire', { capabilities: ['demo'] }, session)).ok)
+    await call('release', {}, 'a')
+    assert.deepEqual(pluginManager.actions, [['install', 'demo-plugin@1.2.3', { enabled: true, saveExact: true }]])
+    assert.ok((await call('release', {}, 'b')).ok)
+    assert.deepEqual(pluginManager.actions.slice(1), policy === 'keep' ? [] :
+      policy === 'disable' ? [['enable', 'demo-plugin', false]] : [['remove', 'demo-plugin']])
+    assert.equal(await readFile(join(profileDir, 'cordis.patch.yml'), 'utf8'), '# patch\n[]\n')
+  })
+}
+
+test('uninstall never removes pre-existing bundles or user upgrades', async t => {
+  const pluginManager = manager({ name: 'demo-plugin', installed: true, enabled: false, version: '1.0.0' })
+  const { call, profileDir } = await fixture(t, { pluginAfterTask: 'uninstall', catalog: pluginCatalog }, { pluginManager })
+  await mkdir(join(profileDir, 'node_modules', 'demo-plugin'), { recursive: true })
+  for (const initial of [false, true, null]) {
+    if (initial === null) pluginManager.current = null
+    else pluginManager.current.enabled = initial
+    assert.ok((await call('acquire', { capabilities: ['demo'] })).ok)
+    if (initial === null) pluginManager.current.version = '2.0.0'
+    await call('release')
+    assert.equal(pluginManager.current.enabled, initial ?? true)
+  }
+  assert.deepEqual(pluginManager.actions.map(x => x[0]), ['enable', 'enable', 'install'])
+})
