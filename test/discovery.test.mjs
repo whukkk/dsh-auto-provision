@@ -132,3 +132,20 @@ test('verify the exact pinned npm version if the market and npm keyword results 
   const result = await discovery.discover('dsh-calc-tool', 'plugin', config, net)
   assert.equal(result.selected?.package, 'dsh-calc-tool@1.0.0')
 })
+
+test('GitHub-only plugin needs a pinned commit and matching bundle manifest', async () => {
+  const config = normalizeConfig({ discovery: {
+    trustedPlugins: { 'dsh-calc-tool@1.0.0': 'author/dsh-calc-tool#' + sha },
+  } })
+  for (const valid of [true, false]) {
+    const net = mockNetwork()
+    const request = net.fetch
+    net.fetch = async url => {
+      if (!url.endsWith('/contents/package.json?ref=' + sha)) return request(url)
+      const manifest = { name: 'dsh-calc-tool', version: '1.0.0', dsh: valid ? { bundle: { patch: 'patch.yml' } } : {} }
+      return Response.json({ type: 'file', encoding: 'base64', content: Buffer.from(JSON.stringify(manifest)).toString('base64') })
+    }
+    const result = await discovery.discover('dsh-calc-tool', 'plugin', config, net)
+    assert.equal(result.selected?.package, valid ? 'github:author/dsh-calc-tool#' + sha : undefined)
+  }
+})

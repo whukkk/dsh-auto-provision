@@ -953,3 +953,19 @@ test('installPlugin: 契约 §1.2 —— 不卸载、不从 bundles 摘名字（
     await cleanup(home.dir)
   }
 })
+
+test('skill package specs reject flags and shell syntax before invoking the package manager', async () => {
+  for (const spec of ['--config.ignore-scripts=false', 'bad package', 'github:me/repo#bad&arg']) {
+    let called = false
+    const installed = await installSkill({ channel: spec.startsWith('github:') ? 'github' : 'npm', package: spec },
+      { runPnpm: async () => { called = true } })
+    assert.equal(installed.ok, false)
+    assert.equal(called, false)
+  }
+})
+
+test('skill package installation always disables lifecycle scripts', async () => {
+  let argv
+  await installSkill({ channel: 'npm', package: 'demo@1.0.0' }, { runPnpm: async args => { argv = args } })
+  assert.ok(argv.includes('--ignore-scripts'))
+})
