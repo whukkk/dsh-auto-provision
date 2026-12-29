@@ -120,3 +120,15 @@ test('raw host unavailable uses the matching GitHub blob and rejects corrupt byt
     assert.equal(result.ok, good)
   }
 })
+
+test('verify the exact pinned npm version if the market and npm keyword results omit it', async () => {
+  const net = mockNetwork()
+  net.pluginMarket.listIndexes = () => []
+  const request = net.fetch
+  net.fetch = async url => url === 'https://registry.npmjs.org/dsh-calc-tool/1.0.0'
+    ? Response.json({ name: 'dsh-calc-tool', version: '1.0.0', repository: plugin.repository,
+        dsh: { bundle: { patch: 'cordis.patch.yml' } } })
+    : request(url)
+  const result = await discovery.discover('dsh-calc-tool', 'plugin', config, net)
+  assert.equal(result.selected?.package, 'dsh-calc-tool@1.0.0')
+})
