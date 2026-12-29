@@ -498,3 +498,22 @@ test('tool settings validate policy values and never grant trust, redirect insta
   assert.equal((await call('config', { action: 'set', patch: { skillAfterTask: 'delete', pluginAfterTask: 'keep' } })).ok, true)
   assert.equal((await call('status')).skillAfterTask, 'delete')
 })
+
+test('invalid config never silently enables networking or gets overwritten', async t => {
+  const { call, dshHome } = await fixture(t)
+  const path = join(dshHome, 'auto-provision/config.json')
+  await writeFile(path, '{"enabled": false,')
+  assert.equal((await call('status')).enabled, false)
+  assert.equal((await call('config', { action: 'set', patch: { graceMs: 20 } })).ok, false)
+  assert.equal(await readFile(path, 'utf8'), '{"enabled": false,')
+})
+
+test('parallel updates persist both policies without losing rules', async t => {
+  const { call } = await fixture(t)
+  await Promise.all([{ skillAfterTask: 'delete' }, { pluginAfterTask: 'keep' }].map(patch =>
+    call('config', { action: 'set', patch })))
+  const status = await call('status')
+  assert.equal(status.skillAfterTask, 'delete')
+  assert.equal(status.pluginAfterTask, 'keep')
+  assert.equal(status.rules[0].id, 'demo-rule')
+})

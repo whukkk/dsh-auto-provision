@@ -123,6 +123,7 @@ export function apply(ctx, rawConfig = {}) {
 
   async function saveConfig(patch) {
     const saved = await saveUserConfig(patch, { dshHome })
+    if (!saved.ok) return saved
     cachedConfig = null
     log('settings changed: ' + Object.keys(patch).join(', '))
     return { ok: saved.ok, path: saved.path }
@@ -155,7 +156,7 @@ export function apply(ctx, rawConfig = {}) {
   }
 
   // -------------------------------------------------------------------------
-  // Multiple registration paths (events, tools, HTTP routes) collect their
+  // Multiple registration paths (events and tools) collect their
   // disposers here, so the teardown is declared once, for all of them.
   const push = (disposer) => {
     if (typeof disposer === 'function') disposers.push(disposer)
@@ -206,8 +207,6 @@ export function apply(ctx, rawConfig = {}) {
     snapshot(sessionId) {
       return lifecycle.snapshot(sessionId)
     },
-
-
   }
 
   async function lastProfile() {

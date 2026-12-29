@@ -497,3 +497,27 @@ test('createLifecycle：deps 类型不对直接 throw', () => {
   assert.throws(() => createLifecycle({ now: 'nope' }), TypeError);
   assert.throws(() => createLifecycle({ setTimeout: 1 }), TypeError);
 });
+
+test('an expired timer waits for in-flight acquisition and releases it', async () => {
+  let done
+  const wait = new Promise(resolve => { done = resolve })
+  const { lifecycle, clock, released } = setup({ onAcquireImpl: () => wait })
+  const pending = lifecycle.acquire('x', capability('slow'))
+  await flush()
+  lifecycle.noteTurnEnded('x')
+  clock.advance(5001)
+  done({ ok: true })
+  await pending
+  await flush()
+  assert.equal(released.length, 1)
+})
+
+test('new turn cancels queued release during another acquisition', async () => {
+  const { lifecycle, clock, released } = setup()
+  await lifecycle.acquire('x', capability('saved'))
+  lifecycle.noteTurnEnded('x')
+  clock.advance(5001)
+  lifecycle.noteTurnStarted('x')
+  await flush()
+  assert.equal(released.length, 0)
+})
